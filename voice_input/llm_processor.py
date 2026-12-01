@@ -141,14 +141,22 @@ class LLMProcessor:
             logger.warning("LM Studio недоступна: %s", exc)
             return False
 
+    def set_enabled(self, enabled: bool) -> None:
+        """Включает/отключает обработку через LM Studio (Whisper продолжает работать)."""
+        self._config.enabled = enabled
+        logger.info("Обработка через LM Studio %s", "включена" if enabled else "отключена")
+
     def process(self, text: str) -> str:
         """Обрабатывает текст Whisper через LLM.
 
-        При любой ошибке соединения, таймауте или пустом ответе возвращает
-        исходный текст без изменений (fallback).
+        Если обработка отключена или при любой ошибке соединения, таймауте
+        или пустом ответе возвращает исходный текст без изменений (fallback).
         """
         text = text.strip()
         if not text:
+            return text
+        if not self._config.enabled:
+            logger.info("LLM отключена кнопкой — возвращаю исходный текст Whisper")
             return text
         try:
             response = requests.post(

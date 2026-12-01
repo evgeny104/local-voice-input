@@ -55,6 +55,7 @@ class LLMConfig:
     max_tokens: int = 2_000
     timeout_seconds: float = 90.0
     check_timeout_seconds: float = 2.0   # таймаут быстрой проверки доступности
+    enabled: bool = True           # выкл — в буфер идёт сырой текст Whisper без LLM
 
 
 @dataclass

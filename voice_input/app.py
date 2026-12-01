@@ -69,6 +69,22 @@ class AppPipeline:
         """Загружает модель Whisper в память (вызывать один раз при старте)."""
         self._engine.load()
 
+    def set_model_size(self, size: str) -> None:
+        """Меняет размер модели Whisper (применяется при следующей загрузке)."""
+        self._engine.set_model_size(size)
+
+    def load_model(self) -> None:
+        """Загружает/перезагружает модель текущего размера."""
+        self._engine.load()
+
+    def unload_model(self) -> None:
+        """Выгружает модель из памяти."""
+        self._engine.unload()
+
+    def loaded_model_size(self) -> str | None:
+        """Размер загруженной модели (None — выгружена)."""
+        return self._engine.loaded_size
+
     def start_recording(self) -> None:
         self._recorder.start()
 
@@ -80,6 +96,10 @@ class AppPipeline:
 
     def process_text(self, text: str) -> str:
         return self._llm.process(text)
+
+    def set_llm_enabled(self, enabled: bool) -> None:
+        """Включает/отключает обработку через LM Studio."""
+        self._llm.set_enabled(enabled)
 
 
 def clean_temp_files(temp_dir: Path) -> None:

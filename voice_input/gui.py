@@ -76,6 +76,17 @@ STATUS_COLORS = {
 }
 
 
+def _is_model_downloaded(size: str) -> bool:
+    """Есть ли веса модели в кэше Whisper. Ленивый импорт, чтобы демо-окно
+    без установленного whisper не падало."""
+    try:
+        from .whisper_engine import is_model_downloaded
+
+        return is_model_downloaded(size)
+    except ImportError:
+        return False
+
+
 class TranscriptionLike(Protocol):
     """Минимальная форма результата распознавания (см. whisper_engine.Transcription)."""
 
@@ -94,6 +105,11 @@ class Pipeline(Protocol):
     def stop_recording(self) -> Path | None: ...
     def transcribe(self, audio_path: Path) -> TranscriptionLike: ...
     def process_text(self, text: str) -> str: ...
+    def set_llm_enabled(self, enabled: bool) -> None: ...
+    def set_model_size(self, size: str) -> None: ...
+    def load_model(self) -> None: ...
+    def unload_model(self) -> None: ...
+    def loaded_model_size(self) -> str | None: ...
 
 
 @dataclass
@@ -117,6 +133,8 @@ class VoiceController(QObject):
     text_ready = Signal(str)        # сырой текст Whisper — только показ в поле
     final_ready = Signal(str)       # итоговый текст после LLM — показ + буфер обмена
     error_occurred = Signal(str)
+    # состояние модели Whisper: ("loading"|"loaded"|"unloaded"|"error", размер)
+    model_state_changed = Signal(str, str)
 
     def __init__(
         self,
@@ -137,6 +155,7 @@ class VoiceController(QObject):
         self._state_lock = threading.Lock()
         self._active = True        # голосовой ввод включён кнопкой
         self._processing = False   # идёт транскрипция/обработка
+        self._model_loading = False  # идёт загрузка/смена модели в фоновом потоке
 
     def start(self) -> None:
         """Запускает слушатель клавиатуры (вызывать из GUI-потока после show())."""
@@ -153,6 +172,54 @@ class VoiceController(QObject):
             busy = (not active) or self._processing
         self._keyboard.set_busy(busy)
         self.status_changed.emit(AppStatus.IDLE if active else AppStatus.DISABLED)
+
+    def loaded_model_size(self) -> str | None:
+        """Размер модели, загруженной в память (None — выгружена)."""
+        return self._pipeline.loaded_model_size()
+
+    def load_model(self, size: str) -> None:
+        """Меняет размер и загружает модель в фоновом потоке.
+
+        Старая модель выгружается перед загрузкой — память от больших
+        моделей освобождается до выделения новой.
+        """
+        with self._state_lock:
+            if self._model_loading:
+                return
+            self._model_loading = True
+        self.model_state_changed.emit("loading", size)
+        threading.Thread(
+            target=self._load_model_worker, args=(size,), daemon=True, name="model-loader"
+        ).start()
+
+    def _load_model_worker(self, size: str) -> None:
+        try:
+            self._pipeline.set_model_size(size)
+            self._pipeline.unload_model()  # освобождаем память от старой модели
+            self._pipeline.load_model()
+            self.model_state_changed.emit("loaded", size)
+        except Exception:
+            logger.exception("Не удалось загрузить модель Whisper '%s'", size)
+            self.model_state_changed.emit("error", size)
+        finally:
+            with self._state_lock:
+                self._model_loading = False
+
+    def unload_model(self) -> None:
+        """Выгружает модель из памяти (если не идёт фоновая загрузка)."""
+        with self._state_lock:
+            if self._model_loading:
+                return
+        self._pipeline.unload_model()
+        self.model_state_changed.emit("unloaded", "")
+
+    def set_llm_enabled(self, enabled: bool) -> None:
+        """Включает/отключает обработку текста через LM Studio.
+
+        Whisper продолжает работать: при выключенной LLM в буфер обмена
+        попадает сырой текст распознавания.
+        """
+        self._pipeline.set_llm_enabled(enabled)
 
     def _on_space_pressed(self) -> None:
         # поток слушателя: только сигнал, ничего не блокируем
@@ -225,6 +292,7 @@ class VoiceInputWindow(QMainWindow):
         self._config = config
         self._mic_ids: list[int | None] = []
         self._quitting = False
+        self._model_loaded = False
         self._tray: QSystemTrayIcon | None = None
         self._start_in_tray = False
 
@@ -327,18 +395,33 @@ class VoiceInputWindow(QMainWindow):
         self._model_combo = QComboBox()
         self._model_combo.addItems(WHISPER_MODELS)
         self._model_combo.setCurrentText(self._config.whisper.model_size)
-        form.addRow("Модель Whisper:", self._model_combo)
+        self._model_status_label = QLabel()
+        self._model_button = QPushButton()
+        model_row = QHBoxLayout()
+        model_row.addWidget(self._model_combo, stretch=1)
+        model_row.addWidget(self._model_status_label)
+        model_row.addWidget(self._model_button)
+        form.addRow("Модель Whisper:", model_row)
 
         self._llm_url_edit = QLineEdit(self._config.llm.base_url)
         self._llm_check_button = QPushButton("Проверить соединение")
+        self._llm_toggle_button = QPushButton()
+        self._llm_toggle_button.setCheckable(True)
+        self._llm_toggle_button.setChecked(self._config.llm.enabled)
+        # Space управляет записью глобально — кнопка не должна реагировать на него
+        self._llm_toggle_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._update_llm_toggle_text(self._config.llm.enabled)
         llm_row = QHBoxLayout()
         llm_row.addWidget(self._llm_url_edit, stretch=1)
         llm_row.addWidget(self._llm_check_button)
+        llm_row.addWidget(self._llm_toggle_button)
         form.addRow("LM Studio:", llm_row)
 
         root.addWidget(settings_box)
         self.setCentralWidget(central)
         self.set_status(AppStatus.IDLE)
+        # при старте модель уже загружена (app.main грузит её до открытия окна)
+        self._set_model_state("loaded", self._config.whisper.model_size)
 
     def _connect_signals(self) -> None:
         controller = self._controller
@@ -350,6 +433,9 @@ class VoiceInputWindow(QMainWindow):
         self._toggle_button.toggled.connect(self._on_toggle)
         self._mic_combo.currentIndexChanged.connect(self._on_mic_changed)
         self._model_combo.currentTextChanged.connect(self._on_model_changed)
+        self._model_button.clicked.connect(self._on_model_button)
+        controller.model_state_changed.connect(self._set_model_state)
+        self._llm_toggle_button.toggled.connect(self._on_llm_toggle)
         self._llm_check_button.clicked.connect(self._on_check_llm)
         self.llm_check_finished.connect(self._on_llm_check_finished)
 
@@ -362,6 +448,11 @@ class VoiceInputWindow(QMainWindow):
             f"color: white; background-color: {color};"
             "font-weight: bold; padding: 8px; border-radius: 4px;"
         )
+        if status == AppStatus.DONE:
+            # запись при выгруженной модели грузит её лениво — обновляем индикатор
+            size = self._controller.loaded_model_size()
+            if size is not None:
+                self._set_model_state("loaded", size)
 
     def show_text(self, text: str) -> None:
         self._text_edit.setPlainText(text)
@@ -387,7 +478,44 @@ class VoiceInputWindow(QMainWindow):
         self._config.audio.device = self._mic_ids[index]
 
     def _on_model_changed(self, model_size: str) -> None:
-        self._config.whisper.model_size = model_size  # применяется при перезагрузке модели
+        # выбор применяется сразу: старая модель выгружается, новая грузится в фоне
+        self._controller.load_model(model_size)
+
+    def _on_model_button(self) -> None:
+        if self._model_loaded:
+            self._controller.unload_model()
+        else:
+            self._controller.load_model(self._model_combo.currentText())
+
+    def _set_model_state(self, state: str, size: str) -> None:
+        """Слот model_state_changed: обновляет индикатор и кнопку модели."""
+        self._model_combo.setEnabled(state != "loading")
+        self._model_button.setEnabled(state != "loading")
+        self._model_loaded = state == "loaded"
+        self._model_button.setText(
+            "Выгрузить модель" if self._model_loaded else "Загрузить модель"
+        )
+        if state == "loaded":
+            self._model_status_label.setText(f"загружена: {size}")
+            self._model_status_label.setStyleSheet("color: #2e7d32; font-weight: bold;")
+        elif state == "loading":
+            note = "" if _is_model_downloaded(size) else " (идёт скачивание)"
+            self._model_status_label.setText(f"загрузка {size}{note}…")
+            self._model_status_label.setStyleSheet("color: #1565c0; font-weight: bold;")
+        elif state == "unloaded":
+            self._model_status_label.setText("выгружена")
+            self._model_status_label.setStyleSheet("color: #757575; font-weight: bold;")
+        else:  # error
+            self._model_status_label.setText(f"ошибка загрузки {size}")
+            self._model_status_label.setStyleSheet("color: #c62828; font-weight: bold;")
+        logger.info("Состояние модели Whisper: %s (%s)", state, size or "-")
+
+    def _on_llm_toggle(self, checked: bool) -> None:
+        self._update_llm_toggle_text(checked)
+        self._controller.set_llm_enabled(checked)
+
+    def _update_llm_toggle_text(self, checked: bool) -> None:
+        self._llm_toggle_button.setText("LLM: вкл" if checked else "LLM: выкл")
 
     def _on_check_llm(self) -> None:
         url = self._llm_url_edit.text().strip()

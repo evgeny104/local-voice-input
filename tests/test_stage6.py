@@ -63,6 +63,28 @@ class DemoPipeline:
         time.sleep(2.0)
         return DEMO_FINAL
 
+    def set_llm_enabled(self, enabled: bool) -> None:
+        logger.info("Демо: LLM %s", "включена" if enabled else "отключена")
+
+    # Управление моделью: в демо ничего не грузим, только имитация задержки.
+
+    def set_model_size(self, size: str) -> None:
+        logger.info("Демо: выбран размер модели '%s'", size)
+        self._requested_size = size
+
+    def load_model(self) -> None:
+        time.sleep(0.5)
+        self._demo_size = self._requested_size
+
+    def unload_model(self) -> None:
+        self._demo_size = None
+
+    def loaded_model_size(self) -> str | None:
+        return self._demo_size
+
+    _requested_size = "medium"
+    _demo_size = "medium"
+
 
 def main() -> None:
     setup_logging()
